@@ -3,6 +3,7 @@ import { ZERO } from './journal.js';
 import * as reconstruction from './reconstruct.js';
 import * as receipts from '../reports/receipts.js';
 import * as wire from '../ingest/wire.js';
+import { GRACE } from '../registry/schedule.js';
 
 function issue(group, code, reason) {
   return { group, code, reason };
@@ -168,6 +169,59 @@ function reports(db, events) {
   return result;
 }
 
+function stageReports(db, events) {
+  const findings = [];
+  for (const row of db.prepare('SELECT * FROM interims').all()) {
+    const history = events.get(String(row.number)) ?? [];
+    const published = one(history, 'interim-published');
+    const doc = JSON.parse(row.summary);
+    if (!published || published.at !== row.created || published.details.checksum !== row.checksum ||
+        published.details.plot !== row.plot || published.details.starts !== row.starts ||
+        published.details.ends !== row.ends || digest(doc) !== row.checksum ||
+        doc.scope.plot !== row.plot || doc.scope.starts !== row.starts || doc.scope.ends !== row.ends ||
+        !equal(published.details.confirmed, doc.confirmed)) {
+      findings.push(issue('interim', String(row.number), 'statement'));
+    }
+  }
+  return findings;
+}
+
+function arrangements(db, events) {
+  const findings = [];
+  for (const row of db.prepare('SELECT * FROM extensions').all()) {
+    const history = events.get(row.assignment) ?? [];
+    const granted = one(history, 'extension-granted');
+    const assignment = db.prepare('SELECT ends FROM assignments WHERE code=?').get(row.assignment);
+    if (!granted || granted.at !== row.granted || granted.details.until !== row.until ||
+        granted.details.note !== row.note || !assignment || row.until > assignment.ends + GRACE) {
+      findings.push(issue('extension', row.assignment, 'permit'));
+    }
+  }
+  return findings;
+}
+
+function settlements(db, events) {
+  const findings = [];
+  for (const row of db.prepare('SELECT * FROM settlements').all()) {
+    const history = events.get(String(row.number)) ?? [];
+    const settled = one(history, 'scope-settled');
+    const summary = JSON.parse(row.summary);
+    const refs = JSON.parse(row.interims);
+    if (!settled || settled.at !== row.created || settled.details.checksum !== row.checksum ||
+        settled.details.kind !== row.kind || digest(summary) !== row.checksum ||
+        summary.scope.plot !== row.plot || summary.scope.starts !== row.starts ||
+        summary.scope.ends !== row.ends || !equal(settled.details.interims, refs)) {
+      findings.push(issue('settlement', String(row.number), 'statement'));
+    }
+    for (const number of refs) {
+      if (!db.prepare('SELECT 1 FROM interims WHERE number=?').get(number)) {
+        findings.push(issue('settlement', String(row.number), 'interim'));
+      }
+    }
+  }
+  return findings;
+}
+
 export function inspect(db, journal) {
   const sqlite = db.prepare('PRAGMA integrity_check(1)').get().integrity_check === 'ok';
   const references = db.prepare('PRAGMA foreign_key_check').all().length === 0;
@@ -181,12 +235,13 @@ export function inspect(db, journal) {
       for (const row of db.prepare('SELECT * FROM lanes').all()) {
         findings.push(...stream(db, row, events.get(row.assignment) ?? []));
       }
-      findings.push(...anomalyEvidence(db, events), ...reports(db, events), ...reconstruction.compare(db,events), ...receipts.audit(db,events,journal));
+      findings.push(...anomalyEvidence(db, events), ...reports(db, events), ...stageReports(db, events),
+        ...arrangements(db, events), ...settlements(db, events), ...reconstruction.compare(db,events), ...receipts.audit(db,events,journal));
     } catch {
       findings.push(issue('storage', 'internal', 'malformed'));
     }
   }
-  const counts = Object.fromEntries(['plots','sources','assignments','packets','observations','anomalies','reports','receipts']
+  const counts = Object.fromEntries(['plots','sources','assignments','packets','observations','anomalies','reports','receipts','extensions','interims','settlements']
     .map(table => [table, db.prepare('SELECT count(*) AS value FROM '+table).get().value]));
   return { ok: sqlite && references && chain.ok && !findings.length, sqlite, references, chain, findings: findings.slice(0,100), counts };
 }

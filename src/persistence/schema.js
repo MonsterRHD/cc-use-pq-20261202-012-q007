@@ -53,6 +53,24 @@ CREATE TABLE reports (
   ends INTEGER NOT NULL, revision INTEGER NOT NULL, summary TEXT NOT NULL, checksum TEXT NOT NULL,
   created INTEGER NOT NULL, status TEXT NOT NULL, prior INTEGER REFERENCES reports(number)
 );
+CREATE TABLE extensions (
+  number INTEGER PRIMARY KEY, assignment TEXT NOT NULL REFERENCES assignments(code),
+  until INTEGER NOT NULL, granted INTEGER NOT NULL, note TEXT NOT NULL,
+  UNIQUE(assignment)
+);
+CREATE TABLE interims (
+  number INTEGER PRIMARY KEY, plot TEXT NOT NULL REFERENCES plots(code),
+  starts INTEGER NOT NULL, ends INTEGER NOT NULL, summary TEXT NOT NULL,
+  checksum TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE TABLE settlements (
+  number INTEGER PRIMARY KEY, plot TEXT NOT NULL REFERENCES plots(code),
+  starts INTEGER NOT NULL, ends INTEGER NOT NULL, kind TEXT NOT NULL,
+  summary TEXT NOT NULL, checksum TEXT NOT NULL, created INTEGER NOT NULL,
+  interims TEXT NOT NULL, resolution TEXT NOT NULL,
+  UNIQUE(plot,starts,ends)
+);
+CREATE INDEX interim_scope ON interims(plot,starts,ends);
 CREATE TABLE journal (
   number INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL,
   details TEXT NOT NULL, previous TEXT NOT NULL, signature TEXT NOT NULL

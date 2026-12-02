@@ -1,0 +1,215 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { scenario, chain, seal, network, publish } from './support.js';
+import { digest } from '../src/contract.js';
+import { ZERO } from '../src/persistence/journal.js';
+import { send } from '../src/ingest/transport.js';
+
+const code = expected => error => error.code === expected;
+
+function stageScope(f) {
+  return f.apply('preview-interim', f.scope());
+}
+
+function settle(f, interims) {
+  const preview = f.apply('preview-settlement', f.scope());
+  return f.apply('settle-scope', { ...f.scope(), expectChecksum: preview.checksum, interims });
+}
+
+test('stage report confirms finished sources while another waits, then make-up frames settle complete', async t => {
+  const f = scenario(t, 2);
+  f.add('second');
+  f.assignment('extra', 'second', 2);
+  const { port } = await network(f, t);
+  const [mainOne, mainTwo] = chain(f, 2);
+  const [lateOne, lateTwo] = chain(f, 2, { source: 'second', assignment: 'extra' });
+  await send(port, mainOne);
+  await send(port, mainTwo);
+  await send(port, lateOne);
+  f.at = 3000061;
+  const before = stageScope(f);
+  assert.equal(before.summary.state, 'incomplete');
+  assert.deepEqual(before.summary.confirmed, ['morning']);
+  assert.deepEqual(before.summary.waiting, [{ assignment: 'extra', source: 'second', accepted: 1,
+    expected: 2, waitsUntil: 3000180, permitUntil: 3000180, approval: null }]);
+  assert.throws(() => publish(f), code('coverage'));
+  const interim = f.apply('publish-interim', { ...f.scope(), expectChecksum: before.checksum });
+  assert.equal(interim.number, 1);
+  assert.deepEqual(interim.confirmed, ['morning']);
+  assert.equal(f.apply('lane', { assignment: 'morning' }).status, 'sealed');
+  assert.equal(f.apply('lane', { assignment: 'extra' }).status, 'open');
+  const conflict = f.frame(1, ZERO, { stamp: 3000000, readings: [{ channel: 'air-index', value: 5, quality: 'ok' }] });
+  assert.throws(() => f.center.submit(conflict), code('intake_closed'));
+  const unchanged = f.apply('interim-report', { interim: interim.number });
+  assert.equal(unchanged.checksum, interim.checksum);
+  assert.deepEqual(unchanged.summary.confirmedMetrics.find(one => one.channel === 'air-index').value,
+    { count: 2, min: 201, max: 202, sum: 403 });
+  const proof = f.apply('interim-proof', { interim: interim.number });
+  assert.equal(f.apply('verify-interim', proof).valid, true);
+  assert.throws(() => f.apply('grant-extension', { assignment: 'extra', until: 3000181, note: '超许可' }), code('value'));
+  assert.throws(() => f.apply('grant-extension', { assignment: 'extra', until: 3000061, note: '已过去' }), code('value'));
+  const grant = f.apply('grant-extension', { assignment: 'extra', until: 3000120, note: '值班组审批 12-02-01' });
+  assert.equal(grant.permitUntil, 3000180);
+  assert.throws(() => f.apply('grant-extension', { assignment: 'extra', until: 3000130, note: '重复' }), code('exists'));
+  const after = stageScope(f);
+  assert.equal(after.summary.waiting[0].waitsUntil, 3000120);
+  assert.equal(after.summary.waiting[0].approval, '值班组审批 12-02-01');
+  assert.equal(f.apply('lane', { assignment: 'extra' }).grant.until, 3000120);
+  f.at = 3000110;
+  const made_up = await send(port, lateTwo);
+  assert.equal(made_up.value.state, 'accepted');
+  assert.equal(made_up.value.high, 2);
+  f.at = 3000121;
+  f.apply('sweep', {});
+  assert.equal(f.apply('lane', { assignment: 'extra' }).status, 'sealed');
+  const settlement = settle(f, [interim.number]);
+  assert.equal(settlement.kind, 'complete');
+  const view = f.apply('settlement', { settlement: settlement.number });
+  const extra = view.resolution.assignments.find(one => one.assignment === 'extra');
+  assert.equal(extra.staged, 'waiting');
+  assert.equal(extra.final, 'confirmed');
+  assert.deepEqual(extra.supplementary, [2]);
+  assert.deepEqual(extra.grant, { until: 3000120, granted: 3000061, note: '值班组审批 12-02-01' });
+  assert.equal(extra.permitUntil, 3000180);
+  assert.equal(extra.sealed, 'grant-expired');
+  const main = view.resolution.assignments.find(one => one.assignment === 'morning');
+  assert.equal(main.staged, 'confirmed');
+  assert.equal(main.final, 'confirmed');
+  assert.deepEqual(main.supplementary, []);
+  assert.equal(main.sealed, 'interim-confirmed');
+  assert.deepEqual(view.resolution.completed, ['extra']);
+  assert.deepEqual(view.resolution.unchanged, ['morning']);
+  const settleProof = f.apply('settlement-proof', { settlement: settlement.number });
+  assert.equal(f.apply('verify-settlement', settleProof).valid, true);
+  assert.equal(f.apply('verify-interim', proof).valid, true);
+  const report = publish(f);
+  assert.equal(report.revision, 1);
+  assert.equal(f.apply('inspect').ok, true);
+});
+
+test('expired make-up grant marks the final gap and the settlement states the deficiency', t => {
+  const f = scenario(t, 2);
+  f.add('second');
+  f.assignment('extra', 'second', 2);
+  for (const frame of chain(f, 2)) f.center.submit(frame);
+  const [lateOne, lateTwo] = chain(f, 2, { source: 'second', assignment: 'extra' });
+  f.center.submit(lateOne);
+  f.at = 3000061;
+  const interim = f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum });
+  assert.deepEqual(interim.finalGaps, []);
+  f.apply('grant-extension', { assignment: 'extra', until: 3000120, note: '值班组审批 12-02-02' });
+  f.at = 3000121;
+  f.apply('sweep', {});
+  assert.equal(f.apply('lane', { assignment: 'extra' }).status, 'sealed');
+  const anomalies = f.apply('anomalies', { assignment: 'extra' });
+  assert.equal(anomalies.items[0].reason, 'missing-tail');
+  assert.throws(() => f.center.submit(lateTwo), code('intake_closed'));
+  const settlement = settle(f, [interim.number]);
+  assert.equal(settlement.kind, 'deficient');
+  const view = f.apply('settlement', { settlement: settlement.number });
+  const extra = view.resolution.assignments.find(one => one.assignment === 'extra');
+  assert.equal(extra.staged, 'waiting');
+  assert.equal(extra.final, 'final-gap');
+  assert.ok(extra.reasons.includes('missing-packets'));
+  assert.equal(extra.grant.until, 3000120);
+  assert.equal(extra.sealed, 'grant-expired');
+  assert.deepEqual(view.resolution.gaps, ['extra']);
+  assert.deepEqual(view.resolution.completed, []);
+  assert.throws(() => publish(f), code('coverage'));
+  const anomaly = f.apply('anomalies', { assignment: 'extra' }).items[0];
+  f.apply('review-anomaly', { number: anomaly.number, note: '缺口已确认为最终' });
+  const proof = f.apply('settlement-proof', { settlement: settlement.number });
+  assert.equal(f.apply('verify-settlement', proof).valid, true);
+  assert.equal(f.apply('inspect').ok, true);
+});
+
+test('interim document and its proof do not change when frames arrive later', t => {
+  const f = scenario(t, 2);
+  f.add('second');
+  f.assignment('extra', 'second', 2);
+  for (const frame of chain(f, 2)) f.center.submit(frame);
+  const [lateOne, lateTwo] = chain(f, 2, { source: 'second', assignment: 'extra' });
+  f.center.submit(lateOne);
+  f.at = 3000061;
+  const interim = f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum });
+  const original = f.apply('interim-report', { interim: interim.number });
+  const proof = f.apply('interim-proof', { interim: interim.number });
+  f.center.submit(lateTwo);
+  seal(f);
+  const again = f.apply('interim-report', { interim: interim.number });
+  assert.equal(again.checksum, original.checksum);
+  assert.deepEqual(again.summary, original.summary);
+  assert.equal(f.apply('verify-interim', proof).valid, true);
+  const tampered = structuredClone(proof);
+  tampered.value.checksum = digest(tampered.value);
+  assert.equal(f.apply('verify-interim', tampered).valid, false);
+  const settlement = settle(f, [interim.number]);
+  assert.equal(settlement.kind, 'complete');
+  const view = f.apply('settlement', { settlement: settlement.number });
+  const main = view.resolution.assignments.find(one => one.assignment === 'morning');
+  assert.deepEqual(main.evidence, original.summary.assignments.find(one => one.assignment === 'morning').evidence);
+  assert.equal(f.apply('inspect').ok, true);
+});
+
+test('settlement and grants are gated on real permits and resolved waiting', t => {
+  const f = scenario(t, 2);
+  f.add('second');
+  f.assignment('extra', 'second', 2);
+  for (const frame of chain(f, 2)) f.center.submit(frame);
+  f.center.submit(chain(f, 2, { source: 'second', assignment: 'extra' })[0]);
+  f.at = 3000061;
+  assert.throws(() => f.apply('publish-interim', { plot: 'unknown', starts: 3000000, ends: 3000060,
+    expectChecksum: stageScope(f).checksum }), code('unknown'));
+  assert.throws(() => settle(f, [1]), code('pending'));
+  const interim = f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum });
+  const repeated = f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum });
+  assert.equal(repeated.number, interim.number);
+  assert.equal(f.apply('interim-reports', {}).items.length, 1);
+  assert.throws(() => settle(f, [interim.number]), code('pending'));
+  assert.throws(() => settle(f, []), code('value'));
+  assert.throws(() => f.apply('grant-extension', { assignment: 'unknown', until: 3000100, note: '无' }), code('unknown'));
+  f.apply('grant-extension', { assignment: 'extra', until: 3000120, note: '值班组审批 12-02-03' });
+  f.at = 3000121;
+  f.apply('sweep', {});
+  assert.throws(() => f.apply('grant-extension', { assignment: 'extra', until: 3000150, note: '已封存' }), code('closed'));
+  assert.throws(() => settle(f, [99]), code('scope'));
+  const settlement = settle(f, [interim.number]);
+  assert.equal(settlement.kind, 'deficient');
+  assert.throws(() => f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum }), code('exists'));
+  assert.throws(() => settle(f, [interim.number]), code('exists'));
+  const grants = f.apply('extensions', { assignment: 'extra' });
+  assert.equal(grants.items.length, 1);
+  assert.equal(grants.items[0].permitUntil, 3000180);
+  assert.equal(grants.items[0].note, '值班组审批 12-02-03');
+  assert.equal(f.apply('inspect').ok, true);
+});
+
+test('interim cannot be published before the window ends and events are journaled', t => {
+  const f = scenario(t, 1);
+  f.center.submit(f.frame(1));
+  assert.throws(() => f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum }), code('time'));
+  f.at = 3000061;
+  const interim = f.apply('publish-interim', { ...f.scope(), expectChecksum: stageScope(f).checksum });
+  assert.deepEqual(interim.confirmed, ['morning']);
+  assert.equal(interim.state, 'complete');
+  const events = f.apply('events', {}).items;
+  const kinds = events.map(one => one.kind);
+  assert.ok(kinds.includes('lane-sealed'));
+  assert.ok(kinds.includes('interim-published'));
+  const sealed = events.find(one => one.kind === 'lane-sealed');
+  assert.equal(sealed.details.reason, 'interim-confirmed');
+  const published = events.find(one => one.kind === 'interim-published');
+  assert.equal(published.subject, String(interim.number));
+  assert.deepEqual(published.details.confirmed, ['morning']);
+  const list = f.apply('interim-reports', {});
+  assert.equal(list.items.length, 1);
+  assert.equal(list.items[0].released, 3000061);
+  const settlement = settle(f, [interim.number]);
+  assert.equal(settlement.kind, 'complete');
+  assert.equal(f.apply('settlements', {}).items.length, 1);
+  const proof = f.apply('settlement-proof', { settlement: settlement.number });
+  const tampered = structuredClone(proof);
+  tampered.value.kind = 'deficient';
+  assert.equal(f.apply('verify-settlement', tampered).valid, false);
+  assert.equal(f.apply('inspect').ok, true);
+});

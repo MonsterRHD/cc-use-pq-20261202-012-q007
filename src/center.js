@@ -12,6 +12,7 @@ import * as queue from './ingest/queue.js';
 import * as anomalies from './reports/anomalies.js';
 import * as coverage from './reports/coverage.js';
 import * as publication from './reports/publication.js';
+import * as stage from './reports/stage.js';
 import * as historical from './reports/historical.js';
 import * as diagnosis from './reports/diagnosis.js';
 import * as receipts from './reports/receipts.js';
@@ -25,12 +26,15 @@ const MUTATE = {
   'rotate-source': sources.rotate, 'retire-source': sources.retire,
   'open-assignment': schedule.open, 'cancel-assignment': schedule.cancel, 'review-anomaly': anomalies.conclude,
   'publish-report': publication.create, 'withdraw-report': publication.withdraw,
+  'grant-extension': schedule.grant, 'publish-interim': stage.publishInterim, 'settle-scope': stage.settle,
 };
 const LOOKUP = {
   plots: plots.list, sources: sources.list, assignments: schedule.list, lane: queue.status,
   packets: queue.history, anomalies: anomalies.list, observations: query.series,
   quality:quality.dashboard,'quality-overview':quality.overview,preview: coverage.preview, reports: publication.list, report: publication.view,
   receipts:receipts.list,'source-timeline':sourceReview.timeline,'evidence-index':diagnosis.evidenceIndex,'compare-reports':comparison.compare,'report-source':comparison.sourceProof,
+  extensions:schedule.grants,'interim-reports':stage.listInterims,'interim-report':stage.viewInterim,
+  settlements:stage.listSettlements,settlement:stage.viewSettlement,'preview-settlement':stage.previewSettlement,
 };
 
 export class Center {
@@ -99,6 +103,11 @@ export class Center {
       if (action === 'verify-statement') return this.journal.check(db, raw);
       if (action === 'report-proof') return publication.issue(db, raw, this.journal);
       if (action === 'verify-report') return publication.verify(db, raw, this.journal);
+      if (action === 'preview-interim') return stage.previewInterim(db, now(db, this.clock), raw);
+      if (action === 'interim-proof') return stage.interimProof(db, raw, this.journal);
+      if (action === 'verify-interim') return stage.verifyInterim(db, raw, this.journal);
+      if (action === 'settlement-proof') return stage.settlementProof(db, raw, this.journal);
+      if (action === 'verify-settlement') return stage.verifySettlement(db, raw, this.journal);
       if (action === 'inspect') {
         record(raw);
         return integrity.inspect(db, this.journal);

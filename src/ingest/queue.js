@@ -2,6 +2,7 @@ import { canonical, digest, fail, id, integer, page, record, selectPage } from '
 import { missing } from '../persistence/database.js';
 import { ZERO } from '../persistence/journal.js';
 import { MAX_AHEAD } from './wire.js';
+import { GRACE } from '../registry/schedule.js';
 
 export function lane(db, code) {
   return missing(db.prepare('SELECT * FROM lanes WHERE assignment=?').get(id(code)));
@@ -91,11 +92,14 @@ export function close(db, at, assignment, journal, reason) {
 export function status(db, raw) {
   record(raw, ['assignment']);
   const state = lane(db, raw.assignment);
-  const expected = db.prepare('SELECT expected FROM assignments WHERE code=?').get(state.assignment).expected;
+  const window = db.prepare('SELECT ends,expected FROM assignments WHERE code=?').get(state.assignment);
+  const grant = db.prepare('SELECT until,granted,note FROM extensions WHERE assignment=?').get(state.assignment) ?? null;
   const stored = db.prepare('SELECT seq,state FROM packets WHERE assignment=? ORDER BY seq').all(state.assignment);
   const seen = new Set(stored.map(one => one.seq));
-  const missingSeq = Array.from({ length: expected }, (_, i) => i + 1).filter(i => !seen.has(i));
-  return { ...state, expected, missing: missingSeq, pending: stored.filter(one => one.state === 'waiting').map(one => one.seq) };
+  const missingSeq = Array.from({ length: window.expected }, (_, i) => i + 1).filter(i => !seen.has(i));
+  return { ...state, expected: window.expected, missing: missingSeq,
+    pending: stored.filter(one => one.state === 'waiting').map(one => one.seq),
+    permitUntil: window.ends + GRACE, grant };
 }
 
 export function history(db, raw) {

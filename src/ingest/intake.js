@@ -25,7 +25,8 @@ export function accept(db, at, raw, journal) {
   wire.validateScope(assignment, value, at);
   const prior = db.prepare('SELECT checksum,state FROM packets WHERE assignment=? AND seq=?').get(assignment.code, value.seq);
   const reason = schedule.active(assignment, at);
-  if (reason && prior?.checksum !== checksum) fail('intake_closed', '观测接收权限已结束');
+  const sealed = db.prepare('SELECT status FROM lanes WHERE assignment=?').get(assignment.code).status === 'sealed';
+  if ((reason || sealed) && prior?.checksum !== checksum) fail('intake_closed', '观测接收权限已结束');
   const outcome = queue.enqueue(db, at, value, raw, checksum, journal);
   const progressed = outcome.state === 'conflict' ? [] : queue.drain(db, at, assignment.code, journal);
   const lane = queue.lane(db, assignment.code);

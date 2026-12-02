@@ -1,4 +1,4 @@
-import { record, id, integer, text, choose, distinct, canonical, fail, selectPage } from '../contract.js';
+import { record, id, integer, text, choose, distinct, canonical, fail, page, selectPage } from '../contract.js';
 import { missing } from '../persistence/database.js';
 import { ZERO } from '../persistence/journal.js';
 import * as sources from './sources.js';
@@ -10,7 +10,8 @@ export const GRACE = 120;
 
 export function lookup(db, code) {
   return missing(db.prepare(`
-    SELECT a.*,s.closed AS source_closed,s.epoch AS source_epoch,p.closed AS plot_closed,c.closed AS credential_closed
+    SELECT a.*,s.closed AS source_closed,s.epoch AS source_epoch,p.closed AS plot_closed,c.closed AS credential_closed,
+      (SELECT e.until FROM extensions e WHERE e.assignment=a.code) AS grant_until
     FROM assignments a JOIN sources s ON a.source=s.code JOIN plots p ON a.plot=p.code
     JOIN credentials c ON a.source=c.source AND a.epoch=c.epoch WHERE a.code=?
   `).get(id(code)), '没有对应观测试段');
@@ -56,8 +57,35 @@ export function active(row, at) {
   if (row.canceled !== null) return 'assignment-canceled';
   if (row.plot_closed !== null || row.source_closed !== null) return 'source-closed';
   if (row.credential_closed !== null || row.epoch !== row.source_epoch) return 'credential-closed';
+  if (row.grant_until != null && at >= row.grant_until) return 'grant-expired';
   if (at >= row.ends + GRACE) return 'intake-expired';
   return null;
+}
+
+export function grant(db, at, raw, journal) {
+  record(raw, ['assignment', 'until', 'note']);
+  const row = lookup(db, raw.assignment);
+  const note = text(raw.note, '审批依据', 500);
+  const lane = db.prepare('SELECT status FROM lanes WHERE assignment=?').get(row.code);
+  if (lane.status !== 'open') fail('closed', '该时段已停止等待补收');
+  if (active(row, at)) fail('closed', '采集许可已结束');
+  if (row.grant_until !== null) fail('exists', '该等待记录已有补收安排');
+  const until = integer(raw.until, '补收期限', at + 1, row.ends + GRACE);
+  db.prepare('INSERT INTO extensions(assignment,until,granted,note) VALUES (?,?,?,?)').run(row.code, until, at, note);
+  journal.append(db, at, 'extension-granted', row.code, { until, note });
+  return { assignment: row.code, until, granted: at, permitUntil: row.ends + GRACE };
+}
+
+export function grants(db, raw) {
+  record(raw, [], ['assignment', 'after', 'limit']);
+  const { after, limit } = page(raw);
+  const assignment = raw.assignment === undefined ? null : id(raw.assignment);
+  const rows = db.prepare(`
+    SELECT e.*,a.ends AS assignment_ends FROM extensions e JOIN assignments a ON a.code=e.assignment
+      WHERE e.number>? AND (? IS NULL OR e.assignment=?) ORDER BY e.number LIMIT ?
+  `).all(after, assignment, assignment, limit + 1);
+  return selectPage(rows.map(row => ({ number: row.number, assignment: row.assignment, until: row.until,
+    granted: row.granted, note: row.note, permitUntil: row.assignment_ends + GRACE })), limit, 'number');
 }
 
 export function list(db, raw) {

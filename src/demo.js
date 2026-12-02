@@ -89,12 +89,53 @@ export async function demo() {
     const published=fixture.apply('publish-report',{...fixture.scope(),expectChecksum:ready.checksum});
     const proof=fixture.apply('report-proof',{report:published.number});
     ensure(fixture.apply('verify-report',proof).valid,'报告签章不能核对');
+    const stage=await stageFlow(fixture,port);
     const audit=fixture.apply('inspect');
     ensure(audit.ok,'账本无法独立核查');
-    return { high:repeated.value.high, report:published.number, complete:true, audit:audit.counts };
+    return { high:repeated.value.high, report:published.number, complete:true, ...stage, audit:audit.counts };
   } finally {
     await new Promise(resolve=>server.close(resolve));
     fixture.center.close();
     rmSync(folder,{recursive:true,force:true});
   }
+}
+
+async function stageFlow(fixture,port) {
+  fixture.at=3000200;
+  fixture.add('remote');
+  fixture.assignment('day-main','station',2);
+  fixture.assignment('day-remote','remote',2);
+  const mainOne=fixture.frame(1,ZERO,{assignment:'day-main'});
+  const mainTwo=fixture.frame(2,digest(mainOne),{assignment:'day-main'});
+  const remoteOne=fixture.frame(1,ZERO,{assignment:'day-remote',source:'remote'});
+  const remoteTwo=fixture.frame(2,digest(remoteOne),{assignment:'day-remote',source:'remote'});
+  for (const frame of [mainOne,mainTwo,remoteOne]) await send(port,frame);
+  fixture.at=3000261;
+  const scope={plot:'north',starts:3000200,ends:3000260};
+  const preview=fixture.apply('preview-interim',scope);
+  ensure(preview.summary.waiting.length===1,'阶段报告未标出部分收件');
+  ensure(preview.summary.waiting[0].waitsUntil===3000380,'停止等待时刻不符');
+  const interim=fixture.apply('publish-interim',{...scope,expectChecksum:preview.checksum});
+  ensure(interim.confirmed.includes('day-main'),'完整来源未当场确权');
+  ensure(fixture.apply('lane',{assignment:'day-main'}).status==='sealed','确权时段未封存');
+  fixture.apply('grant-extension',{assignment:'day-remote',until:3000320,note:'值班组审批 12-02-01'});
+  const extended=fixture.apply('preview-interim',scope);
+  ensure(extended.summary.waiting[0].waitsUntil===3000320,'已批补收期限未生效');
+  fixture.at=3000280;
+  const madeUp=await send(port,remoteTwo);
+  ensure(madeUp.value.state==='accepted'&&madeUp.value.high===2,'补收帧未被接收');
+  fixture.at=3000381;
+  fixture.apply('sweep',{});
+  const final=fixture.apply('preview-settlement',scope);
+  const settlement=fixture.apply('settle-scope',{...scope,expectChecksum:final.checksum,interims:[interim.number]});
+  ensure(settlement.kind==='complete','补收齐后未能办结');
+  const view=fixture.apply('settlement',{settlement:settlement.number});
+  const remote=view.resolution.assignments.find(one=>one.assignment==='day-remote');
+  ensure(remote.staged==='waiting'&&remote.final==='confirmed','结算未说明补收变化');
+  ensure(remote.grant.until===3000320&&remote.permitUntil===3000380,'结算未载明期限');
+  const settleProof=fixture.apply('settlement-proof',{settlement:settlement.number});
+  ensure(fixture.apply('verify-settlement',settleProof).valid,'结算签章不能核对');
+  const interimProof=fixture.apply('interim-proof',{interim:interim.number});
+  ensure(fixture.apply('verify-interim',interimProof).valid,'阶段报告签章不能核对');
+  return { interim:interim.number, settlement:settlement.number, kind:settlement.kind };
 }

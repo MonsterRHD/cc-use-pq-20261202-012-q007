@@ -10,7 +10,7 @@ export function scope(db, raw) {
   return { plot, starts, ends };
 }
 
-function units(db, cut) {
+export function units(db, cut) {
   return db.prepare(`
     SELECT a.*,l.high,l.head,l.status FROM assignments a JOIN lanes l ON a.code=l.assignment
       WHERE a.plot=? AND a.starts<? AND a.ends>? ORDER BY a.code
@@ -56,8 +56,8 @@ export function sourceCoverage(db, entry, cut) {
     evidence, anomalies: unresolved.map(one => ({ ...one })) };
 }
 
-export function collect(db, cut) {
-  const assignments = units(db, cut).map(entry => sourceCoverage(db, entry, cut));
+export function collect(db, cut, adjust = null) {
+  const assignments = units(db, cut).map(entry => sourceCoverage(db, adjust ? adjust(entry) : entry, cut));
   const metrics = CHANNELS.map(channel => {
     const participating = assignments.flatMap(entry => entry.channels.filter(one => one.channel === channel));
     const usable = participating.length > 0 && participating.every(one => one.value !== null);
